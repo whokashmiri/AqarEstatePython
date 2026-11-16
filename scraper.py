@@ -195,15 +195,75 @@ async def login(browser: Any) -> Any:
     return tab
 
 
+# Set to False once we detect that the session is not logged in; after that,
+# reveal_contact() is skipped for every ad instead of waiting on the login popup.
+CONTACT_REVEAL_ENABLED: bool = True
+
+# Detects the "not logged in" popup that appears after clicking اتصال:
+# it shows a واتساب button but no phone number.
+LOGIN_POPUP_CHECK_JS = r"""
+(() => {
+  const visible = (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+  const wa = [...document.querySelectorAll('button')]
+    .find(b => (b.innerText || '').trim() === 'واتساب' && visible(b));
+  if (!wa) return { whatsapp: false, phone: false };
+  const box = wa.closest('[role="dialog"], [aria-modal="true"]') || wa.parentElement?.parentElement || wa.parentElement;
+  const phone = /(?:\+?966|0)?5\d{8}/.test((box && box.innerText) || '');
+  return { whatsapp: true, phone };
+})();
+"""
+
+CLOSE_POPUP_JS = r"""
+(() => {
+  const dlg = document.querySelector('[role="dialog"], [aria-modal="true"]');
+  if (dlg) {
+    const close = dlg.querySelector('button[aria-label*="close" i], button[aria-label*="إغلاق"], button[aria-label*="اغلاق"]');
+    if (close) { close.click(); return true; }
+  }
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+  return false;
+})();
+"""
+
+
+async def close_popup(tab: Any) -> None:
+    try:
+        await tab.send(uc.cdp.input_.dispatch_key_event("keyDown", key="Escape", code="Escape", windows_virtual_key_code=27))
+        await tab.send(uc.cdp.input_.dispatch_key_event("keyUp", key="Escape", code="Escape", windows_virtual_key_code=27))
+    except Exception:
+        pass
+    try:
+        await tab.evaluate(CLOSE_POPUP_JS)
+    except Exception:
+        pass
+    await sleep_micro()
+
+
 async def reveal_contact(tab: Any) -> None:
-    """Click the contact button after hovering over it — uses the visible UI after login."""
+    """Click the contact button. If the session is not logged in (the popup only offers
+    a واتساب button), close the popup and disable contact reveal for all later ads."""
+    global CONTACT_REVEAL_ENABLED
+    if not CONTACT_REVEAL_ENABLED:
+        return
     try:
         button = await tab.find('اتصال', best_match=True, timeout=5)
-        if button:
-            await hover_element(tab, button)
-            await sleep_read()
-            await button.click()
-            await sleep_random(1.5, 2.5)
+        if not button:
+            return
+        await hover_element(tab, button)
+        await sleep_micro()
+        await button.click()
+
+        # Poll briefly instead of a fixed long wait.
+        for _ in range(8):
+            await asyncio.sleep(0.25)
+            state = unwrap_js(await tab.evaluate(LOGIN_POPUP_CHECK_JS)) or {}
+            if isinstance(state, dict) and state.get("whatsapp"):
+                if not state.get("phone"):
+                    print("Not logged in (واتساب popup shown) — skipping contact reveal from now on.")
+                    CONTACT_REVEAL_ENABLED = False
+                    await close_popup(tab)
+                return
+        await sleep_random(0.3, 0.8)
     except Exception:
         pass
 
